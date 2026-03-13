@@ -1,0 +1,510 @@
+```{r}
+
+```
+
+
+```{r}
+library(glmnet)
+library(xgboost)
+library(tidymodels)
+library(tidyverse)
+library(data.table)
+
+data_dir = "/home/pshinde/repos/cmi-flu/internal_challenge_modeling/data/26-01-12/"
+uga2019_data_dir = "/home/pshinde/repos/cmi-flu/internal_challenge_modeling/models/PCA_model/"
+
+## Load training data
+uga2019_metadata = read_csv(paste0(uga2019_data_dir, "train_participants_short_2019_UGA2019.tsv"))
+uga2019_hai = read_csv(paste0(uga2019_data_dir, "train_hai_UGA_anal_UGA2019.tsv"))
+uga2019_transcriptomics = read_csv(paste0(uga2019_data_dir, "train_transcriptomics_UGA_long_UGA2019.tsv"))
+
+## Load challenge data
+# Load HAI data: Filtering out metadata not needed for calculation
+challenge_hai <- fread(paste0(data_dir, "challenge_hai.tsv"), sep = "\t") %>%
+  dplyr::select(-c(hai_id, material, timepoint))
+
+pc_genes_protein_coding  = read_tsv("/home/pshinde/repos/cmi-flu/internal_challenge_modeling/models/pc_genes_protein_coding.tsv")
+
+# Load Transcriptomics data: Focusing on gene expression counts (TPM)
+challenge_transcriptomics <- fread(
+  paste0("/home/pshinde/repos/cmi-flu/internal_challenge_modeling/data/challenge_transcriptomics_d7.tsv"),
+  sep = "\t",
+  showProgress = TRUE
+)  %>%
+  filter(ensembl_gene_id %in% pc_genes_protein_coding$ensembl_gene_id)
+
+challenge_transcriptomics_d7 = challenge_transcriptomics %>%
+  filter(timepoint == 7) %>%
+  #dplyr::select(-c(transcriptomics_id, material, raw_count))
+  dplyr::select(-c(transcriptomics_id, material, timepoint, raw_count))
+
+
+
+TNFRSF17_ensembl_gene_id = "ENSG00000048462"
+
+chi4_ensembl_gene_ids <- c("ENSG00000004468", "ENSG00000118985",  "ENSG00000135916", "ENSG00000179750",  "ENSG00000111291", "ENSG00000048462", "ENSG00000170456", "ENSG00000197705",  "ENSG00000105974" )
+```
+## Process and Extract HAI 2019 data
+```{r}
+uga2019_hai_d0 = uga2019_hai %>%
+  filter(timepoint == 0)  %>%
+  dplyr::select(-c(timepoint, dataset))  %>%
+  mutate(
+    across( -participant_id, ~ log2(.x + 1) )
+  ) %>%
+  rowwise() %>%
+  mutate(
+    H1N1_target = median(c_across(starts_with("H1N1")), na.rm = TRUE),
+    H3N2_target = median(c_across(starts_with("H3N2")), na.rm = TRUE),
+    B_target    = median(c_across(matches("^Vic B|^Yam B")), na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  # keep only participant_id and subtype-level summaries
+  dplyr::select(participant_id, H1N1_target, H3N2_target, B_target)
+
+uga2019_hai_d28 = uga2019_hai %>%
+  filter(timepoint == 28)  %>%
+  dplyr::select(-c(timepoint, dataset))  %>%
+  mutate(
+    across( -participant_id, ~ log2(.x + 1) )
+  ) %>%
+  rowwise() %>%
+  mutate(
+    H1N1_target = median(c_across(starts_with("H1N1")), na.rm = TRUE),
+    H3N2_target = median(c_across(starts_with("H3N2")), na.rm = TRUE),
+    B_target    = median(c_across(matches("^Vic B|^Yam B")), na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  # keep only participant_id and subtype-level summaries
+  dplyr::select(participant_id, H1N1_target, H3N2_target, B_target)
+
+uga2019_hai_d0_onevar = uga2019_hai_d0 %>%
+  rowwise() %>%
+  mutate(
+    HAI_target = median(c_across(matches("^H|^B")), na.rm = TRUE)
+  ) %>%
+  ungroup()  %>%
+  dplyr::select(participant_id, HAI_target)
+
+uga2019_hai_d28_onevar = uga2019_hai_d28 %>%
+  rowwise() %>%
+  mutate(
+    HAI_target    = median(c_across(matches("^H|^B")), na.rm = TRUE)
+  ) %>%
+  ungroup()  %>%
+  dplyr::select(participant_id, HAI_target)
+
+```
+
+
+## Process and Extract Transcriptomics UGA 2019 data
+```{r}
+uga2019_transcriptomics_sep <- uga2019_transcriptomics %>%
+  mutate(
+    participant_id = sub("_(\\d+)$", "", specimen_id),
+    timepoint = as.integer(sub(".*_(\\d+)$", "\\1", specimen_id))
+  )  %>%
+  dplyr::select(-c(specimen_id)) 
+
+uga2019_transcriptomics_sep_d0 = uga2019_transcriptomics_sep  %>%
+  filter(timepoint == 0) %>%
+  dplyr::select(-c(timepoint))  %>%
+  pivot_wider(
+    names_from  = ensembl_gene_id,
+    values_from = tpm_count,
+    values_fill = 0
+  )
+
+uga2019_transcriptomics_sep_d0_mat = uga2019_transcriptomics_sep_d0 %>%
+  column_to_rownames("participant_id")
+
+uga2019_transcriptomics_sep_d7 = uga2019_transcriptomics_sep  %>%
+  filter(timepoint == 7) %>%
+  dplyr::select(-c(timepoint))  %>%
+  pivot_wider(
+    names_from  = ensembl_gene_id,
+    values_from = tpm_count,
+    values_fill = 7
+  )
+
+uga2019_transcriptomics_sep_d7_mat = uga2019_transcriptomics_sep_d7 %>%
+  column_to_rownames("participant_id")
+
+uga2019_transcriptomics_TNFRSF17_d0 = uga2019_transcriptomics_sep_d0 %>%
+  dplyr::select(c(participant_id, TNFRSF17_ensembl_gene_id)) %>%
+  rename(TNFRSF17 = ENSG00000048462)
+
+uga2019_transcriptomics_TNFRSF17_d7 = uga2019_transcriptomics_sep_d7 %>%
+  dplyr::select(c(participant_id, TNFRSF17_ensembl_gene_id)) %>%
+  rename(TNFRSF17 = ENSG00000048462)
+  
+uga2019_transcriptomics_chi4_d0 = uga2019_transcriptomics_sep_d0 %>%
+  dplyr::select(c(participant_id, chi4_ensembl_gene_ids)) %>%
+  rowwise() %>%
+  mutate(
+    chi4_geo_mean = if (sum(!is.na(c_across(-participant_id))) == 9)
+      2 ^ mean(log2(c_across(-participant_id) + 1), na.rm = TRUE)
+    else
+      NA_real_
+  ) %>%
+  ungroup() %>%
+  dplyr::select(participant_id, chi4_geo_mean)
+
+uga2019_transcriptomics_chi4_d7 = uga2019_transcriptomics_sep_d7 %>%
+  dplyr::select(c(participant_id, chi4_ensembl_gene_ids)) %>%
+  rowwise() %>%
+  mutate(
+    chi4_geo_mean = if (sum(!is.na(c_across(-participant_id))) == 9)
+      2 ^ mean(log2(c_across(-participant_id) + 1), na.rm = TRUE)
+    else
+      NA_real_
+  ) %>%
+  ungroup() %>%
+  dplyr::select(participant_id, chi4_geo_mean)
+
+
+
+```
+# PCA, variance-explained filtering (>1%), visualization, and PC extraction for prediction
+```{r}
+# df: samples x genes matrix or data.frame
+# ensure genes are numeric
+expr_mat <- as.matrix(uga2019_transcriptomics_sep_d7_mat)
+
+# compute variance for each gene (column)
+gene_var <- apply(expr_mat, 2, var, na.rm = TRUE)
+
+# select top 1000 most variable genes
+top1000_genes <- names(sort(gene_var, decreasing = TRUE))[1:1000]
+
+# subset expression matrix
+df_top1000 <- expr_mat[, top1000_genes]
+
+# optional: keep variance table
+top1000_var <- sort(gene_var, decreasing = TRUE)[1:1000]
+
+log_mat <- (df_top1000 + 1)
+
+pca_res <- prcomp(
+  log_mat,
+  center = TRUE,
+  scale. = TRUE
+)
+
+var_explained <- (pca_res$sdev^2) / sum(pca_res$sdev^2)
+
+var_df <- tibble(
+  PC = seq_along(var_explained),
+  pct = 100 * var_explained
+)
+
+ggplot(var_df, aes(x = PC, y = pct)) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  labs(x = "Principal Component", y = "% Variance Explained")
+
+var_df <- var_df %>%
+  mutate(cum_pct = cumsum(pct))
+
+ggplot(var_df, aes(x = PC, y = cum_pct)) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = 50, linetype = "dashed") +
+  geom_hline(yintercept = 80, linetype = "dashed") +
+  labs(x = "Principal Component", y = "Cumulative % Variance Explained")
+
+#pc_keep <- which(var_explained >= 0.01)
+pc_keep <- c(1:12)
+
+pc_scores <- pca_res$x[, pc_keep, drop = FALSE]
+
+# Prepare variance weights
+pc_weights <- var_df %>%
+  mutate(weight = pct / 100) %>%
+  arrange(PC)
+
+pc_df_d7 <- as.data.frame(pc_scores) %>%
+  rownames_to_column("participant_id")
+
+pc_df_d7_scaled_z <- pc_df_d7 %>%
+  mutate(
+    across(starts_with("PC"), scale)
+  ) %>%
+  mutate(
+    across(
+      starts_with("PC"),
+      ~ as.numeric(.x) * pc_weights$weight[match(
+        as.integer(sub("PC", "", cur_column())),
+        pc_weights$PC
+      )]
+    )
+  )
+
+
+if (ncol(pc_scores) >= 2) {
+  ggplot(pc_df_d7, aes(x = PC1, y = PC2)) +
+    geom_point(alpha = 0.6) +
+    labs(x = "PC1 score", y = "PC2 score")
+}
+```
+
+```{r}
+response_UGA2019_d7_mat = (uga2019_hai_d28_onevar) %>%
+  rename(HAI_target_d28 = HAI_target)
+
+df_day7_training <- pc_df_d7_scaled_z %>%
+  #left_join(uga2019_hai_d0_onevar) %>%
+  left_join(uga2019_transcriptomics_TNFRSF17_d0) %>%
+  left_join(uga2019_transcriptomics_chi4_d0)
+
+```
+
+```{r}
+make_model_df <- function(df_baseline, response_mat, response, join_by = "participant_id") {
+  stopifnot(join_by %in% names(df_baseline))
+  stopifnot(join_by %in% names(response_mat))
+  stopifnot(response %in% names(response_mat))
+  
+  df_baseline %>%
+    dplyr::left_join(
+      response_mat %>% dplyr::select(dplyr::all_of(c(join_by, response))),
+      by = join_by
+    )
+}
+
+d7_predictors <- c(
+  grep("^PC", names(df_day7_training), value = TRUE),
+  #"HAI_target",     # baseline d0 (if present)
+  "TNFRSF17",       # baseline d0 (if present)
+  "chi4_geo_mean"   # baseline d0 (if present)
+)
+
+d7_predictors <- intersect(d7_predictors, names(df_day7_training))
+
+
+```
+
+```{r}
+df_model_HAI_d28 <- make_model_df(
+  df_baseline  = df_day7_training,
+  response_mat = response_UGA2019_d7_mat,
+  response     = "HAI_target_d28",
+  join_by      = "participant_id"
+)
+
+res_HAI_d28 <- lasso_loocv_fit_plot(
+  df = df_model_HAI_d28,
+  outcome = "HAI_target_d28",
+  predictors = d7_predictors,
+  id_col = "participant_id",
+  use_lambda = "lambda.min",
+  nfolds = 10
+)
+
+summary(res_HAI_d28$preds$predicted)
+res_HAI_d28$rho
+
+ggplot(res_HAI_d28$preds, aes(x = observed, y = predicted)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(
+    title = "Observed vs predicted (LOOCV)",
+    subtitle = paste0("Spearman ρ = ", round(res_HAI_d28$rho, 2)),
+    x = "Observed HAI d28",
+    y = "Predicted HAI d28"
+  )
+```
+## Process Challenge data : HAI
+```{r}
+challenge_hai_processsed = challenge_hai %>%
+  pivot_wider(
+    id_cols = participant_id,
+    names_from = virus_strain,
+    values_from = value
+  ) %>%
+  mutate(
+    across( -participant_id, ~ log2(.x + 1) )
+  ) %>%
+  rowwise() %>%
+  mutate(
+    H1N1_target = median(c_across(starts_with("H1N1")), na.rm = TRUE),
+    H3N2_target = median(c_across(starts_with("H3N2")), na.rm = TRUE),
+    B_target    = median(c_across(matches("^Vic B|^Yam B")), na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  # keep only participant_id and subtype-level summaries
+  dplyr::select(participant_id, H1N1_target, H3N2_target, B_target) %>%
+  rowwise() %>%
+  mutate(
+    HAI_target = median(c_across(matches("^H|^B")), na.rm = TRUE)
+  ) %>%
+  ungroup()  %>%
+  dplyr::select(participant_id, HAI_target)
+
+```
+
+## Process Challenge data : Transcriptomics
+```{r}
+challenge_transcriptomics_processed_d7 = challenge_transcriptomics_d7  %>%
+  dplyr::mutate(
+    ensembl_gene_id = sub("\\..*$", "", ensembl_gene_id)
+  )   %>%
+  filter(ensembl_gene_id %in% pc_genes_protein_coding$ensembl_gene_id) %>%
+  pivot_wider(
+    names_from  = ensembl_gene_id,
+    values_from = tpm_count,
+    values_fill = 0
+  )
+
+challenge_transcriptomics_TNFRSF17_d7 = challenge_transcriptomics_processed_d7 %>%
+  dplyr::select(c(participant_id, TNFRSF17_ensembl_gene_id)) %>%
+  rename(TNFRSF17 = ENSG00000048462)
+
+challenge_transcriptomics_chi4_d7 = challenge_transcriptomics_processed_d7 %>%
+  dplyr::select(c(participant_id, chi4_ensembl_gene_ids)) %>%
+  rowwise() %>%
+  mutate(
+    chi4_geo_mean = if (sum(!is.na(c_across(-participant_id))) == 9)
+      2 ^ mean(log2(c_across(-participant_id) + 1), na.rm = TRUE)
+    else
+      NA_real_
+  ) %>%
+  ungroup() %>%
+  dplyr::select(participant_id, chi4_geo_mean)
+
+```
+# PCA, variance-explained filtering (>1%), visualization, and PC extraction for prediction
+```{r}
+challenge_expr_mat <- challenge_transcriptomics_d7 %>%
+  select(ensembl_gene_id, participant_id, tpm_count) %>%
+  tidyr::pivot_wider(
+    names_from  = participant_id,
+    values_from = tpm_count
+  ) %>%
+  tibble::column_to_rownames("ensembl_gene_id") %>%
+  t()
+
+# compute variance for each gene (column)
+gene_var <- apply(challenge_expr_mat, 2, var, na.rm = TRUE)
+
+# select top 1000 most variable genes
+top1000_genes <- names(sort(gene_var, decreasing = TRUE))[1:1000]
+
+# subset expression matrix
+df_top1000 <- challenge_expr_mat[, top1000_genes]
+
+# optional: keep variance table
+top1000_var <- sort(gene_var, decreasing = TRUE)[1:1000]
+
+log_mat <- (df_top1000 + 1)
+
+pca_res <- prcomp(
+  log_mat,
+  center = TRUE,
+  scale. = TRUE
+)
+
+var_explained <- (pca_res$sdev^2) / sum(pca_res$sdev^2)
+
+var_df <- tibble(
+  PC = seq_along(var_explained),
+  pct = 100 * var_explained
+)
+
+ggplot(var_df, aes(x = PC, y = pct)) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  labs(x = "Principal Component", y = "% Variance Explained")
+
+var_df <- var_df %>%
+  mutate(cum_pct = cumsum(pct))
+
+ggplot(var_df, aes(x = PC, y = cum_pct)) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = 50, linetype = "dashed") +
+  geom_hline(yintercept = 80, linetype = "dashed") +
+  labs(x = "Principal Component", y = "Cumulative % Variance Explained")
+
+#pc_keep <- which(var_explained >= 0.01)
+pc_keep <- c(1:12)
+
+# Prepare variance weights
+pc_weights <- var_df %>%
+  mutate(weight = pct / 100) %>%
+  arrange(PC)
+
+pc_scores <- pca_res$x[, pc_keep, drop = FALSE]
+
+challenge_pc_df_d7 <- as.data.frame(pc_scores) %>%
+  rownames_to_column("participant_id")
+
+challenge_pc_df_d7_scaled_z <- challenge_pc_df_d7 %>%
+  mutate(
+    across(starts_with("PC"), scale)
+  ) %>%
+  mutate(
+    across(
+      starts_with("PC"),
+      ~ as.numeric(.x) * pc_weights$weight[match(
+        as.integer(sub("PC", "", cur_column())),
+        pc_weights$PC
+      )]
+    )
+  )
+
+
+if (ncol(pc_scores) >= 2) {
+  ggplot(challenge_pc_df_d7, aes(x = PC1, y = PC2)) +
+    geom_point(alpha = 0.6) +
+    labs(x = "PC1 score", y = "PC2 score")
+}
+```
+## Assemble Challege data
+```{r}
+challenge_df_d7 <- challenge_pc_df_d7_scaled_z %>%
+  #left_join(challenge_hai_processsed, by = "participant_id") %>%
+  left_join(challenge_transcriptomics_TNFRSF17_d7, by = "participant_id") %>%  
+  left_join(challenge_transcriptomics_chi4_d7,     by = "participant_id")      
+
+challenge_d7_predictors <- names(challenge_df_d7)
+
+```
+## Predict HAI_target
+```{r}
+X_chal_HAI <- challenge_df_d7 %>%
+  arrange(participant_id) %>%
+  tibble::column_to_rownames("participant_id") %>%
+  dplyr::select(dplyr::all_of(res_HAI_d28$predictors)) %>%
+  dplyr::mutate(dplyr::across(dplyr::everything(), as.numeric)) %>%
+  as.matrix()
+
+challenge_pred_HAI <- predict(
+  res_HAI_d28$final_cv_fit,
+  newx = X_chal_HAI,
+  s = res_HAI_d28$lambda_use
+)
+
+selected_predictors_HAI <- extract_lasso_predictors(
+  cv_fit = res_HAI_d28$final_cv_fit,
+  lambda = res_HAI_d28$lambda_use
+)
+
+selected_predictors_HAI
+
+df_pred_HAI <- challenge_pred_HAI %>%
+  as.data.frame() %>%
+  tibble::rownames_to_column("participant_id") %>%
+  dplyr::rename(HAI_target_d28 = s1)
+
+```
+
+## Write prediction results
+```{r}
+pca_model_predictions = (df_pred_HAI)
+
+#write_tsv(pca_model_predictions, "pca_model_d7_scaled_predictions_PCAOnly.tsv")
+```
+

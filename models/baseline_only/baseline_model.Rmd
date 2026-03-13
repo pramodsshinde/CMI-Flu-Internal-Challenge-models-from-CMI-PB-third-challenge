@@ -1,0 +1,153 @@
+---
+title: "Baseline only model"
+output: html_document
+date: "2026-01-20"
+---
+
+### Environment Setup and Data Loading
+
+#### First, we load the necessary libraries and the challenge datasets. The datasets include Hemagglutination Inhibition (HAI) titers, flow cytometry cell counts, and transcriptomics (RNA-seq) data.
+
+```{r message=FALSE, warning=FALSE}
+# source("codebase_basic.R")
+library(data.table)
+library(dplyr)
+library(readr)
+
+# Path to the challenge data (Baseline/Day 0 values)
+data_dir = "/home/pshinde/repos/cmi-flu/internal_challenge_modeling/data/26-01-12/"
+
+# Load HAI data: Filtering out metadata not needed for calculation
+challenge_hai <- fread(paste0(data_dir, "challenge_hai.tsv"), sep = "\t") %>%
+  dplyr::select(-c(hai_id, material, timepoint))
+
+# Load Transcriptomics data: Focusing on gene expression counts (TPM)
+challenge_transcriptomics <- fread(
+  paste0(data_dir, "challenge_transcriptomics.tsv"),
+  sep = "\t",
+  showProgress = TRUE
+) %>%
+dplyr::select(-c(transcriptomics_id, material, timepoint, raw_count))
+```
+
+### Task 2.1: Predicting TNFRSF17 Expression
+
+#### Objective: Predict the post-vaccination expression level of the TNFRSF17 gene (a marker for plasma cells).
+
+#### Approach: We extract the baseline Transcripts Per Million (TPM) count for the specific Ensembl ID associated with TNFRSF17 and use it as our submission value.
+
+```{r}
+TNFRSF17_ensembl_gene_id = "ENSG00000048462.TNFRSF17.protein_coding"
+
+task_2_1_tpm_count = challenge_transcriptomics %>%
+  filter(ensembl_gene_id %in% TNFRSF17_ensembl_gene_id)
+
+task_2_1_submission = task_2_1_tpm_count %>%
+  dplyr::select(-c(ensembl_gene_id)) %>%
+  rename("Task_2.1*" = tpm_count)
+```
+
+### Task 2.6: CHI4 Gene Signature (Geometric Mean)
+
+#### Objective: Predict the aggregate response of the CHI4 gene signature, which consists of 9 specific genes related to immune response.
+
+#### Approach: For each participant, we calculate the geometric mean of the baseline TPM values for these 9 genes. The geometric mean is calculated using the formula: exp(mean(log(values+1)))
+
+```{r}
+chi4_ensembl_gene_ids <- list(
+  CD38       = "ENSG00000004468.CD38.protein_coding",
+  ELL2       = "ENSG00000118985.ELL2.protein_coding",
+  ITM2C     = "ENSG00000135916.ITM2C.protein_coding",
+  APOBEC3B  = "ENSG00000179750.APOBEC3B.protein_coding",
+  GPRC5D    = "ENSG00000111291.GPRC5D.protein_coding",
+  TNFRSF17  = "ENSG00000048462.TNFRSF17.protein_coding",
+  DENND5B   = "ENSG00000170456.DENND5B.protein_coding",
+  KLHL14    = "ENSG00000197705.KLHL14.protein_coding",
+  CAV1      = "ENSG00000105974.CAV1.protein_coding"
+)
+
+task_2_6_data = challenge_transcriptomics %>%
+  filter(ensembl_gene_id %in% chi4_ensembl_gene_ids)
+
+task_2_6_geo_mean_per_id <- task_2_6_data[
+  , if (.N == 9)
+      .(geo_mean = exp(mean(log(tpm_count + 1))))
+    else
+      .(geo_mean = NA_real_),
+  by = participant_id
+]
+
+task_2_6_submission = task_2_6_geo_mean_per_id %>%
+  rename("Task_2.6*" = geo_mean)
+```
+
+### Task 3.4 & 3.5: HAI Titer Predictions
+
+#### Objective: Predict the average antibody response (HAI titers) across different sets of viral strains.
+
+#### Task 3.4: Geometric mean of titers for the 3 specific vaccine strains used in the 2022-2023 season.
+
+#### Task 3.5: Geometric mean of titers across all 17 viral strains included in the dataset.
+
+#### Approach: Similar to the transcriptomics task, we take the baseline titers (Day 0), add a pseudo-count of 1 to handle zero values, and calculate the geometric mean.
+
+```{r}
+vaccine_strains <- list(
+  "H1N1 A/Victoria/4897/2022",
+  "H3N2 A/Massachusetts/18/2022",
+  "Vic B/Austria/1359417/2021"
+)
+
+# task 3.4
+
+task_3_4_data = challenge_hai %>%
+  filter(virus_strain %in% vaccine_strains)
+
+task_3_4_geo_mean_per_id <- task_3_4_data[
+  , if (.N == 3)
+      .(geo_mean = exp(mean(log(value + 1))))
+    else
+      .(geo_mean = NA_real_),
+  by = participant_id
+]
+
+task_3_4_submission = task_3_4_geo_mean_per_id %>%
+  rename("Task_3.4*" = geo_mean)
+
+## task 3.5
+
+task_3_5_data = challenge_hai 
+
+task_3_5_geo_mean_per_id <- task_3_5_data[
+  , if (.N == 17)
+      .(geo_mean = exp(mean(log(value + 1))))
+    else
+      .(geo_mean = NA_real_),
+  by = participant_id
+]
+
+task_3_5_submission = task_3_5_geo_mean_per_id %>%
+  rename("Task_3.5*" = geo_mean)
+```
+
+### Prepare submission
+
+#### The individual task predictions are joined into a single data frame based on participant_id. This final table represents our "Naive Baseline Model" where we assume the participant's immune state remains constant post-vaccination.
+
+```{r}
+top_4_tasks_submission = task_2_1_submission %>%
+  left_join(task_2_6_submission) %>%
+  left_join(task_3_4_submission) %>%
+  left_join(task_3_5_submission) %>%
+  rename(Participant_id = participant_id)
+
+head(top_4_tasks_submission)
+
+# write_csv(top_4_tasks_submission, "baseline_only_model_submission.csv")
+
+```
+### sessionInfo()
+```{r}
+sessionInfo()
+```
+

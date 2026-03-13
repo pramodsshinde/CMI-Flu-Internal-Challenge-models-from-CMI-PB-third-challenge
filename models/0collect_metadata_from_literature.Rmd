@@ -1,0 +1,24 @@
+```{r}
+source("codebase_basic.R")
+```
+
+
+## Extract Gene labels etc from Ensembl
+```{r}
+# Connect to Ensembl
+mart <- useMart("ensembl", dataset = "hsapiens_gene_ensembl")
+
+# Pull a table of protein-coding genes
+pc_genes <- getBM(
+  attributes = c("ensembl_gene_id", "hgnc_symbol", "gene_biotype"),
+  filters = "biotype",
+  values = "protein_coding",
+  mart = mart
+)
+
+pc_genes_protein_coding = pc_genes %>%
+  filter(gene_biotype == "protein_coding") %>%
+  filter(nchar(hgnc_symbol) > 1)
+
+#write_tsv(pc_genes_protein_coding, "pc_genes_protein_coding.tsv")
+```

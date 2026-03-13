@@ -1,0 +1,108 @@
+---
+title: "Extracting data from Kaggle"
+output: html_document
+date: "2026-01-20"
+---
+
+```{r}
+#source("codebase_basic.R")
+library(pvca)
+library(tidymodels)
+data_dir = "/home/pshinde/repos/cmi-flu/internal_challenge_modeling/data/26-01-12/"
+```
+
+
+## Load data from Kaggle
+# 1. Downloaded all data files from Kaggle
+```{r}
+train_participants = read_tsv(paste0(data_dir, "train_participants.tsv")) %>%
+  dplyr::select(c("participant_id", "subject", "biological_sex", "race", "ethnicity", "min_age", "investigation_id", "investigation_name", "arm_id", "arm_name"))
+
+train_participants_short = train_participants %>%
+  dplyr::select(c("participant_id", "investigation_id", "arm_id"))
+  
+
+#train_transcriptomics = read_tsv(paste0(data_dir, "train_transcriptomics.tsv")) ## This takes ages to upload data so I used fread command
+train_transcriptomics <- fread(
+  paste0(data_dir, "train_transcriptomics.tsv"),
+  sep = "\t",
+  showProgress = TRUE
+) %>%
+dplyr::select(-c(transcriptomics_id, material))
+
+# Load HAI data: Filtering out metadata not needed for calculation
+train_hai <- fread(paste0(data_dir, "train_hai.tsv"), sep = "\t")
+challenge_hai <- fread(paste0(data_dir, "challenge_hai.tsv"), sep = "\t") %>%
+  dplyr::select(-c(hai_id, material))
+
+train_flow = read_tsv(paste0(data_dir, "train_flow.tsv"))
+
+pc_genes_protein_coding  = read_tsv("pc_genes_protein_coding.tsv")
+train_transcriptomics_protein_coding = train_transcriptomics %>%
+  filter(ensembl_gene_id %in% pc_genes_protein_coding$ensembl_gene_id)
+
+```
+### Extract 2019_UGA 
+```{r}
+train_participants_short_2019_UGA = train_participants_short %>%
+  filter(investigation_id %in% c("2019_UGA"))
+
+train_hai_UGA_long = train_hai %>%
+  dplyr::select(-c(hai_id, material)) %>%
+  filter(participant_id %in% unique(train_participants_short_2019_UGA$participant_id)) %>%
+  filter(timepoint %in% c(0, 28)) %>%
+  mutate(specimen_id = paste0(participant_id, "_", timepoint)) %>%
+  dplyr::select(-c(participant_id, timepoint)) %>%
+  filter(virus_strain %in% unique(challenge_hai$virus_strain))
+
+train_hai_UGA_wide = train_hai_UGA_long   %>%
+  pivot_wider(
+    names_from  = virus_strain,
+    values_from = value
+  )
+  
+train_hai_UGA_metadata = train_hai_UGA_wide %>%
+  dplyr::select(specimen_id) %>%
+  separate(
+    specimen_id, 
+    into = c("participant_id", "timepoint"), 
+    sep = "_(?=[^_]+$)", # Splits at the last underscore
+    remove = FALSE       # Keeps the original column for reference
+  ) %>%
+  left_join(train_participants_short_2019_UGA)
+
+
+
+```
+
+# Inspect Transcriptomics data
+
+```{r}
+train_transcriptomics_UGA_long = train_transcriptomics_protein_coding %>%
+  dplyr::select(-c(raw_count)) %>%
+  filter(participant_id %in% unique(train_participants_short_2019_UGA$participant_id)) %>%
+  filter(timepoint %in% c(0, 7)) %>%
+  mutate(specimen_id = paste0(participant_id, "_", timepoint)) %>%
+  dplyr::select(-c(participant_id, timepoint)) 
+
+na_by_cohort <- train_transcriptomics_UGA_long %>%
+ mutate(dataset = sub("\\..*$", "", specimen_id))  %>%
+  group_by(dataset) %>%
+  summarise(
+    total_na = sum(is.na(tpm_count)),
+    .groups = "drop"
+  )
+
+ggplot(na_by_cohort, aes(cohort, total_na, fill = cohort)) +
+  geom_col(width = 0.6) +
+  theme_bw() +
+  theme(legend.position = "none") +
+  labs(
+    title = "Total number of NA values by cohort",
+    y = "Total NA count"
+  )
+
+#write_csv(train_transcriptomics_UGA_long, "train_transcriptomics_UGA_long_UGA2019.tsv")
+#write_csv(train_participants_short_2019_UGA, "train_participants_short_2019_UGA2019.tsv")
+
+```

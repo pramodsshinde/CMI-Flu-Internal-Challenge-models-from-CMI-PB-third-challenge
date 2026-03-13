@@ -1,0 +1,134 @@
+
+---
+title: "Step 2: RandomForest model and use of baseline data"
+output: html_notebook
+---
+
+```{r warning=FALSE}
+source("codebaseRF.R")
+```
+
+```{r}
+data_dir = "/home/pshinde/repos/cmi-flu/internal_challenge_modeling/models/MOFA_model/"
+
+# Load the saved MAE objects
+mae_training <- readRDS(paste0(data_dir, "data/mae_training.rds"))
+mae_challenge <- readRDS(paste0(data_dir, "data/mae_challenge.rds"))
+
+uga2019_target_data = read_tsv(paste0(data_dir, "data/uga2019_target_data.tsv"))
+```
+# 1. Get Training Features (X)
+```{r}
+
+X_train_seq <- assay(mae_training[["seq"]], "exprs") %>%
+  t()  %>%
+  as.data.frame() %>%
+  dplyr::rename(TNFRSF17_D0 = ENSG00000048462) %>%
+  rownames_to_column("participant_id")
+
+X_train_hai_d0 = assay(mae_training[["hai"]], "exprs")  %>%
+  t()  %>%
+  as.data.frame() %>%
+  rownames_to_column("participant_id")  
+
+X_train = X_train_seq %>%
+  left_join(X_train_hai_d0)  
+```
+
+```{r}
+target_list <- c("TNFRSF17_D7", "HAI_target_D28")
+
+rf_res <- run_rf_spearman_targets(
+  X_train = X_train,
+  target_data = uga2019_target_data,
+  target_list = target_list,
+  nfold = 5,
+  seed = 1,
+  num_trees = 1000
+)
+
+```
+
+## Ploting
+```{r}
+rForest_res$metrics |>
+  tidyr::pivot_longer(c(cv_best_spearman, train_spearman)) |>
+  ggplot(aes(target, value, fill = name)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  theme_bw() +
+  labs(
+    x = "Target",
+    y = "Spearman correlation",
+    fill = "Metric"
+  )
+
+coef_df <- map_dfr(names(rForest_res$models), function(target_name) {
+
+  coef_mat <- as.matrix(
+    coef(
+      rForest_res$models[[target_name]],
+      s = rForest_res$lambdas[target_name]
+    )
+  )
+
+  tibble(
+    feature = rownames(coef_mat),
+    coefficient = coef_mat[,1],
+    target = target_name
+  )
+}) |>
+  filter(feature != "(Intercept)", coefficient != 0)
+
+coef_df <- map_dfr(names(rForest_res$models), function(target_name) {
+
+  coef_mat <- as.matrix(
+    coef(
+      rForest_res$models[[target_name]],
+      s = rForest_res$lambdas[target_name]
+    )
+  )
+
+  tibble(
+    feature = rownames(coef_mat),
+    coefficient = coef_mat[,1],
+    target = target_name
+  )
+}) |>
+  filter(feature != "(Intercept)", coefficient != 0)
+
+```
+# 2. Get Challenge Features (Y)
+```{r}
+
+
+Y_challenge_seq <- assay(mae_challenge[["seq"]], "exprs") %>%
+  t()  %>%
+  as.data.frame() %>%
+  dplyr::rename(TNFRSF17_D0 = ENSG00000048462) %>%
+  rownames_to_column("participant_id")
+
+Y_challenge_hai_d0 = assay(mae_challenge[["hai"]], "exprs")  %>%
+  t()  %>%
+  as.data.frame() %>%
+  rownames_to_column("participant_id")  
+
+Y_challenge = X_train_seq %>%
+  left_join(X_train_hai_d0)  
+
+# Check
+#setdiff(res_train_model$feature_cols, colnames(X_challenge))
+```
+
+```{r}
+# Your challenge features (MOFA factors + TNFRSF17_D0 joined, etc.)
+# X_challenge <- y_train_mofa_factors %>% left_join(y_TNFRSF17_D0, by="participant_id")
+
+challenge_preds_rForest <- predict_rForest_targets(rForest_res, Y_challenge)
+
+challenge_preds_rForest$preds_wide
+```
+
+## Write prediction results
+```{r}
+#write.table(challenge_preds_rForest$preds_wide, file = "data/elasticNET_challenge_predictions.tsv", sep = "\t", row.names = FALSE,  quote = FALSE)
+```

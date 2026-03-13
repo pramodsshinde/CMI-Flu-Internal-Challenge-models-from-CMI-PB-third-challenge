@@ -1,0 +1,147 @@
+---
+title: "Step 2: MOFA model and use of baseline data"
+output: html_notebook
+---
+
+```{r warning=FALSE}
+source("codebaseMOFA.R")
+```
+
+```{r}
+# Load the saved MAE objects
+mae_training <- readRDS("data/mae_training.rds")
+mae_challenge <- readRDS("data/mae_challenge.rds")
+
+uga2019_target_data = read_tsv("data/uga2019_target_data.tsv")
+```
+
+## Create MOFA models
+```{r}
+# --- Training Model ---
+MOFA_train <- run_integrated_mofa(mae_training)
+saveRDS(MOFA_train, "data/MOFA_train_trained.rds")
+
+# --- Challenge Model ---
+MOFA_challenge <- run_integrated_mofa(mae_challenge)
+saveRDS(MOFA_challenge, "data/MOFA_challenge_trained.rds")
+```
+
+```{r}
+#MOFA_train = readRDS("data/MOFA_train_trained.rds")
+#MOFA_challenge = readRDS("data/MOFA_challenge_trained.rds")
+
+# Total variance explained per view
+#plot_variance_explained(MOFA_train, max_rp2 = 15)
+
+# Total variance explained per factor
+plot_variance_explained(MOFA_train, plot_total = TRUE)
+plot_variance_explained(MOFA_challenge, plot_total = TRUE)
+```
+```{r}
+# 1. Get Training Features (X)
+X_train_mofa_factors <- get_factors(MOFA_train)[[1]] %>%
+  as.data.frame()  %>%
+  rownames_to_column("participant_id")
+
+TNFRSF17_D0 <- assay(mae_training[["seq"]], "exprs") %>%
+  t()  %>%
+  as.data.frame() %>%
+  dplyr::select(ENSG00000048462)  %>%
+  dplyr::rename(TNFRSF17_D0 = ENSG00000048462) %>%
+  rownames_to_column("participant_id")
+
+uga2019_hai_d0_onevar = assay(mae_training[["hai"]], "exprs")  %>%
+  t()  %>%
+  as.data.frame() %>%
+  rownames_to_column("participant_id")  %>%
+  rowwise() %>%
+  mutate(
+    HAI_target_D0    = median(c_across(matches("^H|^B")), na.rm = TRUE)
+  ) %>%
+  ungroup()  %>%
+  dplyr::select(participant_id, HAI_target_D0)
+
+X_train = X_train_mofa_factors %>%
+  left_join(TNFRSF17_D0)  %>%
+  left_join(uga2019_hai_d0_onevar)
+  
+```
+
+
+```{r}
+target_list <- c("TNFRSF17_D7", "HAI_target_D28")
+
+res_train_model <- run_xgb_spearman_targets(
+  X_train = X_train,
+  target_data = uga2019_target_data,
+  target_list = target_list
+)
+
+#saveRDS(res_train_model, "data/res_train_model.RDS")
+
+res_train_model$metrics          # Spearman CV + train Spearman per target
+res_train_model$preds_long       # long table: id, target, truth, pred
+res_train_model$preds_wide       # wide table: id + one pred column per target
+res_train_model$models$TNFRSF17_D7  # the fitted xgb.Booster for that target
+
+
+xgb.importance(
+  model = res_train_model$models$TNFRSF17_D7
+) |>
+  xgb.plot.importance(top_n = 15)
+
+xgb.importance(
+  model = res_train_model$models$HAI_target_D28
+) |>
+  xgb.plot.importance(top_n = 15)
+```
+
+
+```{r}
+# 1. Get Training Features (X)
+Y_challenge_mofa_factors <- get_factors(MOFA_challenge)[[1]] %>%
+  as.data.frame()  %>%
+  rownames_to_column("participant_id")
+
+Y_TNFRSF17_D0 <- assay(mae_challenge[["seq"]], "exprs") %>%
+  t()  %>%
+  as.data.frame() %>%
+  dplyr::select(ENSG00000048462)  %>%
+  dplyr::rename(TNFRSF17_D0 = ENSG00000048462) %>%
+  rownames_to_column("participant_id")
+
+Y_hai_d0_onevar = assay(mae_challenge[["hai"]], "exprs")  %>%
+  t()  %>%
+  as.data.frame() %>%
+  rownames_to_column("participant_id")  %>%
+  rowwise() %>%
+  mutate(
+    HAI_target_D0    = median(c_across(matches("^H|^B")), na.rm = TRUE)
+  ) %>%
+  ungroup()  %>%
+  dplyr::select(participant_id, HAI_target_D0)
+
+X_challenge = Y_challenge_mofa_factors %>%
+  left_join(Y_TNFRSF17_D0)  %>%
+  left_join(Y_hai_d0_onevar)
+
+# Check
+#setdiff(res_train_model$feature_cols, colnames(X_challenge))
+```
+
+
+## Do predictions
+```{r}
+challenge_preds <- predict_xgb_targets(
+  model_result = res_train_model,
+  X_new = X_challenge
+)
+
+challenge_preds$preds_wide
+```
+
+
+## Write prediction results
+```{r}
+#write.table(challenge_preds$preds_wide, file = "data/mofa_challenge_predictions.tsv", sep = "\t", row.names = FALSE,  quote = FALSE)
+```

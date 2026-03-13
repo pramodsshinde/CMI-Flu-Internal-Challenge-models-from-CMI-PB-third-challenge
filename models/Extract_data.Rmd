@@ -1,0 +1,301 @@
+---
+title: "Extracting data from Kaggle"
+output: html_document
+date: "2026-01-20"
+---
+
+```{r}
+source("codebase_basic.R")
+library(pvca)
+library(tidymodels)
+data_dir = "/home/pshinde/repos/cmi-flu/internal_challenge_modeling/data/26-01-12/"
+```
+
+
+## Load data from Kaggle
+# 1. Downloaded all data files from Kaggle
+```{r}
+train_participants = read_tsv(paste0(data_dir, "train_participants.tsv")) %>%
+  dplyr::select(c("participant_id", "subject", "biological_sex", "race", "ethnicity", "min_age", "investigation_id", "investigation_name", "arm_id", "arm_name"))
+
+train_participants_short = train_participants %>%
+  dplyr::select(c("participant_id", "investigation_id", "arm_id"))
+  
+
+#train_transcriptomics = read_tsv(paste0(data_dir, "train_transcriptomics.tsv")) ## This takes ages to upload data so I used fread command
+train_transcriptomics <- fread(
+  paste0(data_dir, "train_transcriptomics.tsv"),
+  sep = "\t",
+  showProgress = TRUE
+) %>%
+dplyr::select(-c(transcriptomics_id, material))
+
+# Load HAI data: Filtering out metadata not needed for calculation
+train_hai <- fread(paste0(data_dir, "train_hai.tsv"), sep = "\t")
+challenge_hai <- fread(paste0(data_dir, "challenge_hai.tsv"), sep = "\t") %>%
+  dplyr::select(-c(hai_id, material))
+
+train_flow = read_tsv(paste0(data_dir, "train_flow.tsv"))
+
+pc_genes_protein_coding  = read_tsv("pc_genes_protein_coding.tsv")
+train_transcriptomics_protein_coding = train_transcriptomics %>%
+  filter(ensembl_gene_id %in% pc_genes_protein_coding$ensembl_gene_id)
+
+```
+
+
+### List which studies has which data
+```{r}
+train_participants_shortest = train_participants_short %>%
+  dplyr::select(c(participant_id, investigation_id)) %>%
+  distinct() 
+
+train_hai_participant_data = train_hai %>%
+  dplyr::select(participant_id) %>%
+  distinct() %>%
+  mutate(HAI = "YES") %>%
+  left_join(train_participants_shortest) %>%
+  dplyr::select(investigation_id, HAI)  %>%
+  distinct()
+
+train_flow_participant_data = train_flow %>%
+  dplyr::select(participant_id) %>%
+  distinct() %>%
+  mutate(FLOW = "YES") %>%
+  left_join(train_participants_shortest) %>%
+  dplyr::select(investigation_id, FLOW)  %>%
+  distinct()
+
+train_transcriptomics_participant_data = train_transcriptomics %>%
+  dplyr::select(participant_id) %>%
+  distinct() %>%
+  mutate(transcriptomics = "YES") %>%
+  left_join(train_participants_shortest) %>%
+  dplyr::select(investigation_id, transcriptomics)  %>%
+  distinct()
+
+study_vs_assays = train_hai_participant_data %>%
+  #left_join(train_flow_participant_data) %>%
+  left_join(train_transcriptomics_participant_data) %>%
+  filter(HAI == "YES", transcriptomics == "YES")
+  
+print(study_vs_assays)
+
+train_participants_short_shortlisted_studies = train_participants_short %>%
+  filter(investigation_id %in% c("2019_UGA", "2020_UGA", "SDY2867"))
+  
+```
+
+
+### Focus on three studies: 2019_UGA, 2020_UGA and SDY2867 -> Remove SDY2867 and focus on UGA cohorts
+### Focus on two studies: 2019_UGA, 2020_UGA
+
+### Extract 2019_UGA and 2020_UGA data
+```{r}
+train_participants_short_2019_UGA = train_participants_short %>%
+  filter(investigation_id %in% c("2019_UGA"))
+
+train_hai_UGA_long = train_hai %>%
+  dplyr::select(-c(hai_id, material)) %>%
+  filter(participant_id %in% unique(train_participants_short_2019_UGA$participant_id)) %>%
+  filter(timepoint %in% c(0, 28)) %>%
+  mutate(specimen_id = paste0(participant_id, "_", timepoint)) %>%
+  dplyr::select(-c(participant_id, timepoint)) %>%
+  filter(virus_strain %in% unique(challenge_hai$virus_strain))
+
+train_hai_UGA_wide = train_hai_UGA_long   %>%
+  pivot_wider(
+    names_from  = virus_strain,
+    values_from = value
+  )
+  
+train_hai_UGA_metadata = train_hai_UGA_wide %>%
+  dplyr::select(specimen_id) %>%
+  separate(
+    specimen_id, 
+    into = c("participant_id", "timepoint"), 
+    sep = "_(?=[^_]+$)", # Splits at the last underscore
+    remove = FALSE       # Keeps the original column for reference
+  ) %>%
+  left_join(train_participants_short_2019_UGA)
+
+
+
+```
+
+## Inspect HAI data
+```{r}
+train_hai_UGA_anal = train_hai_UGA_wide %>%
+  separate(
+    specimen_id, 
+    into = c("participant_id", "timepoint"), 
+    sep = "_(?=[^_]+$)", # Splits at the last underscore
+    remove = FALSE       # Keeps the original column for reference
+  )  %>%
+  dplyr::select(-specimen_id)  %>%
+    mutate(dataset = str_extract(participant_id, "^[^.]+"))
+  
+write_csv(train_hai_UGA_anal, "train_hai_UGA_anal_UGA2019.tsv")
+
+df_pair <- train_hai_UGA_anal %>%
+  mutate(dataset = sub("\\..*$", "", participant_id),
+         timepoint = as.integer(timepoint)) %>%
+  pivot_longer(
+    -c(participant_id, dataset, timepoint),
+    names_to = "strain",
+    values_to = "titer"
+  ) %>%
+  mutate(titer = log2(as.numeric(titer))) %>%   # key flu-specific step
+  filter(timepoint %in% c(0, 28)) %>%
+  pivot_wider(names_from = timepoint, values_from = titer) %>%
+  drop_na(`0`, `28`)
+
+ggplot(df_pair, aes(`0`, `28`)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = FALSE) +
+  facet_grid(dataset ~ strain, scales = "free") +
+  labs(x = "Day 0 (log2 HAI)", y = "Day 28 (log2 HAI)") +
+  theme_bw()
+
+df_pair %>%
+  group_by(dataset, strain) %>%
+  summarise(r = cor(`0`, `28`), n = n(), .groups = "drop")
+
+print("Log2 values of each analyte corelate well beween day 0 and day 28")
+```
+## Check for batch effects
+```{r}
+train_hai_UGA_anal_d0 <- train_hai_UGA_anal %>%
+  mutate(
+    dataset   = if_else(is.na(dataset) | dataset == "", sub("\\..*$", "", participant_id), dataset),
+    year      = factor(sub("_.*$", "", dataset)),
+    timepoint = as.integer(timepoint)
+  ) %>%
+  filter(timepoint == 0)
+
+id_cols <- c("participant_id", "dataset", "year", "timepoint")
+strain_cols <- setdiff(names(hai), id_cols)
+
+# ---- Build feature x sample matrix (strains x participants) ----
+mat_data <- train_hai_UGA_anal_d0 %>%
+  dplyr::select(participant_id, all_of(strain_cols)) %>%
+  mutate(across(all_of(strain_cols), as.numeric)) %>%
+  column_to_rownames("participant_id") %>%
+  t() %>%
+  log2()
+
+# ---- INSERTED STEP: NA filtering + KNN imputation ----
+counts_data <- mat_data[rowMeans(is.na(mat_data)) < 1, ] %>%
+  as.matrix() %>%
+  impute.knn() %>%
+  .$data
+
+# ---- Metadata (samples x covariates) ----
+meta <- train_hai_UGA_anal_d0 %>%
+  distinct(participant_id, dataset, year) %>%
+  as.data.frame()
+rownames(meta) <- meta$participant_id
+
+# Align samples
+counts_data <- counts_data[, rownames(meta), drop = FALSE]
+
+pc <- prcomp(t(counts_data), center = TRUE, scale. = TRUE)
+ve <- (pc$sdev^2) / sum(pc$sdev^2)
+
+pca_df <- data.frame(
+  PC1  = pc$x[,1],
+  PC2  = pc$x[,2],
+  year = meta$year
+)
+
+ggplot(pca_df, aes(PC1, PC2, color = year)) +
+  geom_point(alpha = 0.6, size = 2) +
+  stat_ellipse(type = "norm", linewidth = 1) +
+  stat_summary(
+    fun = mean, geom = "point",
+    shape = 4, size = 4, stroke = 1.2
+  ) +
+  labs(
+    title = "PCA of Day 0 HAI titers",
+    subtitle = "Ellipses and centroids by year (PERMANOVA R² = 0.064, p = 0.001)",
+    x = sprintf("PC1 (%.1f%%)", 100 * ve[1]),
+    y = sprintf("PC2 (%.1f%%)", 100 * ve[2])
+  ) +
+  theme_bw()
+
+print("Since there is no batch effect, we will use HAI data as it is (without correction)")
+```
+## Inspect Transcriptomics data
+
+```{r}
+train_transcriptomics_UGA_long = train_transcriptomics_protein_coding %>%
+  dplyr::select(-c(raw_count)) %>%
+  filter(participant_id %in% unique(train_participants_short_2019_UGA$participant_id)) %>%
+  filter(timepoint %in% c(0, 7)) %>%
+  mutate(specimen_id = paste0(participant_id, "_", timepoint)) %>%
+  dplyr::select(-c(participant_id, timepoint)) 
+
+na_by_cohort <- train_transcriptomics_UGA_long %>%
+ mutate(dataset = sub("\\..*$", "", specimen_id))  %>%
+  group_by(dataset) %>%
+  summarise(
+    total_na = sum(is.na(tpm_count)),
+    .groups = "drop"
+  )
+
+ggplot(na_by_cohort, aes(cohort, total_na, fill = cohort)) +
+  geom_col(width = 0.6) +
+  theme_bw() +
+  theme(legend.position = "none") +
+  labs(
+    title = "Total number of NA values by cohort",
+    y = "Total NA count"
+  )
+
+#write_csv(train_transcriptomics_UGA_long, "train_transcriptomics_UGA_long_UGA2019.tsv")
+#write_csv(train_participants_short_2019_UGA, "train_participants_short_2019_UGA2019.tsv")
+
+```
+
+## Inspect Transcriptomics data
+```{r}
+## Clean Transcriptomics event IDs
+table(is.na(train_transcriptomics_protein_coding$raw_count))
+table(is.na(train_transcriptomics_protein_coding$tpm_count))
+
+train_transcriptomics_event_ids = unique(train_transcriptomics_protein_coding$event_id)
+train_events_transcriptomics = train_transcriptomics_protein_coding %>%
+  dplyr::select(-c(raw_count))
+
+train_events_transcriptomics_d0 = train_events_transcriptomics %>%
+  filter(timepoint == 0)
+
+## Clean HAI event IDs
+train_hai_event_ids = unique(train_hai$event_id)
+train_events_hai = train_events_short %>%
+  filter(assay %in% c("HAI")) %>%
+  filter(event_id %in% train_hai_event_ids) %>%
+  left_join(train_participants_short) %>%
+  distinct()
+
+## Clean Flow event IDs
+train_flow_event_ids = unique(train_flow$event_id)
+train_events_flow = train_events_short %>%
+  filter(assay %in% c("Flow")) %>%
+  filter(event_id %in% train_flow_event_ids) %>%
+  left_join(train_participants_short) %>%
+  distinct()
+```
+## Inspect Transcriptomics data
+```{r}
+train_transcriptomics_protein_coding_d0 = train_transcriptomics_protein_coding
+
+```
+
+
+
+```{r}
+
+```
+
+

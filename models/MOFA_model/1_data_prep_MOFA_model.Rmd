@@ -1,0 +1,266 @@
+---
+title: "MOFA model and use of baseline data"
+output: html_notebook
+---
+
+```{r warning=FALSE}
+source("codebaseMOFA.R")
+```
+
+# Read Training data and challenge data
+```{r}
+data_input_dir = "/home/pshinde/repos/cmi-flu/internal_challenge_modeling/models/PCA_model/"
+
+uga2019_transcriptomics_sep_long  = read_csv(paste0(data_input_dir, "train_transcriptomics_UGA_long_UGA2019.tsv"))
+uga2019_hai  = read_csv(paste0(data_input_dir, "train_hai_UGA_anal_UGA2019.tsv"))
+train_participants_short_2019_UGA2019  = read_csv(paste0(data_input_dir, "train_participants_short_2019_UGA2019.tsv"))
+pc_genes_protein_coding = read_tsv("/home/pshinde/repos/cmi-flu/internal_challenge_modeling/models/pc_genes_protein_coding.tsv")
+
+uga2019_transcriptomics_sep_d0 = uga2019_transcriptomics_sep_long %>%
+  filter(str_detect(specimen_id, "_0$")) %>%
+  pivot_wider(names_from = "ensembl_gene_id", values_from = "tpm_count") %>%
+  mutate(
+    specimen_id = str_remove(specimen_id, "_0$"),
+    participant_id = specimen_id
+  )
+
+## Read Challenge data from data files
+data_dir_challenge = "/home/pshinde/repos/cmi-flu/internal_challenge_modeling/data/26-01-12/"
+
+# Load HAI data: Filtering out metadata not needed for calculation
+challenge_hai <- fread(paste0(data_dir_challenge, "challenge_hai.tsv"), sep = "\t") %>%
+  filter(timepoint == 0)  %>%
+  dplyr::select(-c(hai_id, material, timepoint))
+
+# Load Transcriptomics data: Focusing on gene expression counts (TPM)
+challenge_transcriptomics <- fread(
+  paste0(data_dir_challenge, "challenge_transcriptomics.tsv"),
+  sep = "\t",
+  showProgress = TRUE
+) %>%
+dplyr::select(-c(transcriptomics_id, material, timepoint, raw_count))
+
+TNFRSF17_ensembl_gene_id = "ENSG00000048462"
+```
+
+## Extract target variables
+```{r}
+uga2019_transcriptomics_sep_d7_TNFRSF17 = uga2019_transcriptomics_sep_long %>%
+  filter(str_detect(specimen_id, "_7$")) %>%
+  pivot_wider(names_from = "ensembl_gene_id", values_from = "tpm_count") %>%
+  mutate(
+    specimen_id = str_remove(specimen_id, "_7$"),
+    participant_id = specimen_id
+  )  %>%
+  dplyr::select(c(participant_id, ENSG00000048462) ) %>%
+  dplyr::rename(TNFRSF17_D7 = ENSG00000048462)
+
+uga2019_hai_d28_onevar = uga2019_hai  %>%
+  filter(timepoint == 28) %>%
+  dplyr::select(-c(timepoint, dataset)) %>%
+  arrange(participant_id) %>%
+  mutate(
+    across( -participant_id, ~ log2(.x + 1) )
+  ) %>%
+  rowwise() %>%
+  mutate(
+    HAI_target_D28    = median(c_across(matches("^H|^B")), na.rm = TRUE)
+  ) %>%
+  ungroup()  %>%
+  dplyr::select(participant_id, HAI_target_D28)
+
+uga2019_target_data = uga2019_transcriptomics_sep_d7_TNFRSF17 %>%
+  left_join(uga2019_hai_d28_onevar)
+
+write_tsv(uga2019_target_data, "data/uga2019_target_data.tsv")
+
+```
+```{r}
+## Transcriptomics data : Training
+# ----------------------------------------------------------------
+expr_mat_training <- uga2019_transcriptomics_sep_d0 %>%
+  arrange(participant_id) %>%
+  column_to_rownames("participant_id") %>%
+  as.matrix()
+
+gene_var_training <- apply(expr_mat_training, 2, var, na.rm = TRUE)
+
+# Select top 1000 most variable genes
+top1000_genes_training <- names(sort(gene_var_training, decreasing = TRUE))[1:2000]
+
+# Create top 999 by removing the specific gene
+top999_genes_training <- setdiff(top1000_genes_training, "ENSG00000048462")
+
+
+## Transcriptomics data : Challenge
+# ----------------------------------------------------------------
+expr_mat_challenge <- challenge_transcriptomics %>%
+  dplyr::mutate(
+    ensembl_gene_id = sub("\\..*$", "", ensembl_gene_id)
+  ) %>%
+  filter(ensembl_gene_id %in% pc_genes_protein_coding$ensembl_gene_id) %>%
+  pivot_wider(
+    names_from  = ensembl_gene_id,
+    values_from = tpm_count,
+    values_fill = 0
+  ) %>%
+  arrange(participant_id) %>%
+  column_to_rownames("participant_id") %>%
+  as.matrix()
+
+gene_var_challenge <- apply(expr_mat_challenge, 2, var, na.rm = TRUE)
+
+# Select top 1000 most variable genes
+top1000_genes_challenge <- names(sort(gene_var_challenge, decreasing = TRUE))[1:2000]
+
+# Create top 999 by removing the specific gene
+top999_genes_challenge <- setdiff(top1000_genes_challenge, "ENSG00000048462")
+```
+
+## Transcriptomics data : Common Genes
+```{r}
+# 1. Identify genes that are in the top 1000 of BOTH datasets
+common_genes <- intersect(top1000_genes_training, top1000_genes_challenge)
+
+# 2. FORCE inclusion of your target gene
+target_gene <- "ENSG00000048462"
+
+# Check if it exists in the raw matrices first to avoid subscript errors
+if (target_gene %in% colnames(expr_mat_training) && target_gene %in% colnames(expr_mat_challenge)) {
+  # unique() ensures we don't duplicate it if it was already in the intersection
+  common_genes <- unique(c(common_genes, target_gene))
+} else {
+  stop("The gene ENSG00000048462 is missing from one of the source matrices!")
+}
+
+# 3. Subset and Align
+# Sorting is best practice to ensure column order is identical
+common_genes <- sort(common_genes)
+
+training_seq_d0_common <- as.data.frame(expr_mat_training[, common_genes])
+challenge_seq_d0_common <- as.data.frame(expr_mat_challenge[, common_genes])
+
+# 4. Final Verifications
+message("Final count of common genes: ", length(common_genes))
+message("Is ENSG00000048462 present? ", target_gene %in% common_genes)
+message("Are columns identical? ", all(colnames(training_seq_d0_common) == colnames(challenge_seq_d0_common)))
+```
+
+# HAI data
+```{r}
+training_hai_d0_3strains = uga2019_hai  %>%
+  filter(timepoint == 0)  %>%
+  dplyr::select(-c(timepoint, dataset)) %>%
+  filter(participant_id %in% rownames(expr_mat_training)) %>%
+  arrange(participant_id)  %>%
+  mutate(
+    across( -participant_id, ~ log2(.x + 1) )
+  ) %>%
+  rowwise() %>%
+  mutate(
+    H1N1_target = median(c_across(starts_with("H1N1")), na.rm = TRUE),
+    H3N2_target = median(c_across(starts_with("H3N2")), na.rm = TRUE),
+    B_target    = median(c_across(matches("^Vic B|^Yam B")), na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  dplyr::select(participant_id, H1N1_target, H3N2_target, B_target)
+
+challenge_hai_processsed_threeStrains = challenge_hai %>%
+  pivot_wider(
+    id_cols = participant_id,
+    names_from = virus_strain,
+    values_from = value
+  ) %>%
+  mutate(
+    across( -participant_id, ~ log2(.x + 1) )
+  ) %>%
+  rowwise() %>%
+  mutate(
+    H1N1_target = median(c_across(starts_with("H1N1")), na.rm = TRUE),
+    H3N2_target = median(c_across(starts_with("H3N2")), na.rm = TRUE),
+    B_target    = median(c_across(matches("^Vic B|^Yam B")), na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  dplyr::select(participant_id, H1N1_target, H3N2_target, B_target)
+```
+
+
+
+# Mapping and Saving Training Data
+```{r}
+# 1. Identify common participants for Training
+common_participants_training <- intersect(
+  training_hai_d0_3strains$participant_id, 
+  rownames(training_seq_d0_common)
+)
+
+# 2. Subset and Align Training datasets
+# We convert HAI to a matrix with participant_id as rownames to match Seq format
+training_hai_final <- training_hai_d0_3strains %>%
+  filter(participant_id %in% common_participants_training) %>%
+  arrange(match(participant_id, common_participants_training)) %>%
+  column_to_rownames("participant_id") %>%
+  as.matrix()
+
+training_seq_final <- training_seq_d0_common[common_participants_training, ] %>%
+  as.matrix()
+
+# 3. Final Check & Save
+stopifnot(all(rownames(training_hai_final) == rownames(training_seq_final)))
+
+data_training_clean <- list(
+  hai = clean_block_knn(training_hai_final), 
+  seq = clean_block_knn(training_seq_final)
+)
+
+# 2. Construct MultiAssayExperiment
+# We use t() because SummarizedExperiment/MOFA expects Features x Samples
+mae_training <- MultiAssayExperiment(
+  experiments = list(
+    hai = SummarizedExperiment(assays = list(exprs = t(data_training_clean$hai))),
+    seq = SummarizedExperiment(assays = list(exprs = t(data_training_clean$seq)))
+  )
+)
+
+saveRDS(mae_training, "data/mae_training.rds")
+```
+
+# Mapping and Saving Challenge Data
+```{r}
+# 1. Identify common participants for Challenge
+common_participants_challenge <- intersect(
+  challenge_hai_processsed_threeStrains$participant_id, 
+  rownames(challenge_seq_d0_common)
+)
+
+# 2. Subset and Align Challenge datasets
+challenge_hai_final <- challenge_hai_processsed_threeStrains %>%
+  filter(participant_id %in% common_participants_challenge) %>%
+  arrange(match(participant_id, common_participants_challenge)) %>%
+  column_to_rownames("participant_id") %>%
+  as.matrix()
+
+challenge_seq_final <- challenge_seq_d0_common[common_participants_challenge, ] %>%
+  as.matrix()
+
+# 3. Final Check & Save
+stopifnot(all(rownames(challenge_hai_final) == rownames(challenge_seq_final)))
+
+# 1. Clean and Impute Challenge Data
+data_challenge_clean <- list(
+  hai = clean_block_knn(challenge_hai_final),
+  seq = clean_block_knn(challenge_seq_final)
+)
+
+# 2. Construct MultiAssayExperiment
+mae_challenge <- MultiAssayExperiment(
+  experiments = list(
+    hai = SummarizedExperiment(assays = list(exprs = t(data_challenge_clean$hai))),
+    seq = SummarizedExperiment(assays = list(exprs = t(data_challenge_clean$seq)))
+  )
+)
+
+# 3. Save as RDS
+saveRDS(mae_challenge, "data/mae_challenge.rds")
+```
+
